@@ -26,7 +26,8 @@ stocks:
   - {symbol: AMD80,    name: AMD,              group: dr, status: accumulate, underlying: AMD}
   - {symbol: GOOG80,   name: Alphabet,         group: dr, status: accumulate, underlying: GOOG}
   - {symbol: TSLA80,   name: Tesla,            group: dr, status: accumulate, underlying: TSLA}
-
+  - {symbol: TACC, name: ทีเอซี คอนซูมเมอร์, group: th, status: accumulate}
+  - {symbol: GOLD, name: ทองคำ XAU/USD, group: index, status: accumulate, underlying: "GC=F"}
 # ===== เกณฑ์การแจ้งเตือน (ปรับได้) =====
 settings:
   # CDC ActionZone V3 — ตั้งให้ตรงกับ TradingView "CDC ActionZone V3 2020 close 12 26 1"
