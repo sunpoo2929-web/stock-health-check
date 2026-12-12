@@ -258,6 +258,44 @@ def yahoo_ticker(item: dict) -> str:
     return item.get("underlying") or f"{item['symbol']}.BK"
 
 
+def _session_open(meta: dict) -> tuple[bool, int | None]:
+    reg = (meta.get("currentTradingPeriod") or {}).get("regular") or {}
+    start, end = reg.get("start"), reg.get("end")
+    now_ts = time.time()
+    return bool(start and end and start <= now_ts < end), start
+
+
+def _drop_unfinished_bar(df: pd.DataFrame, meta: dict, tz, ticker: str) -> pd.DataFrame:
+    """ถ้ารันระหว่างตลาดยังเปิด แท่งของวันนั้นยังไม่ใช่ราคาปิด — ตัดทิ้ง ใช้วันทำการก่อนหน้าแทน"""
+    is_open, start = _session_open(meta)
+    if is_open and len(df):
+        d = pd.Timestamp(dt.datetime.fromtimestamp(start, tz).date())
+        if df.index[-1] >= d:
+            print(f"[info] {ticker}: ตลาดยังเปิดอยู่ ตัดแท่ง {df.index[-1].date()} ที่ยังไม่ปิดออก", file=sys.stderr)
+            df = df[df.index < d]
+    return df
+
+
+def _patch_today_from_meta(df: pd.DataFrame, meta: dict, tz, ticker: str) -> pd.DataFrame:
+    """Yahoo มักออกแท่งรายวันของหุ้นไทยช้า แต่ราคาปิดล่าสุดใน meta มาก่อน
+    ถ้า meta บอกว่ามีการซื้อขายวันที่ใหม่กว่าแท่งล่าสุด ให้เติมแท่งของวันนั้นจาก meta (เฉพาะหุ้นไทย .BK)"""
+    if not ticker.endswith(".BK") or _session_open(meta)[0]:
+        return df
+    rmt, px = meta.get("regularMarketTime"), meta.get("regularMarketPrice")
+    if not rmt or not px:
+        return df
+    d = pd.Timestamp(dt.datetime.fromtimestamp(rmt, tz).date())
+    row = {"Open": meta.get("regularMarketOpen") or px, "High": meta.get("regularMarketDayHigh") or px,
+           "Low": meta.get("regularMarketDayLow") or px, "Close": px, "Volume": meta.get("regularMarketVolume") or 0}
+    if len(df) == 0 or d > df.index[-1]:
+        df = pd.concat([df, pd.DataFrame([row], index=[d], dtype=float)])
+        print(f"[info] {ticker}: เติมแท่ง {d.date()} จากราคาล่าสุดของ Yahoo (แท่งรายวันยังไม่ออก)", file=sys.stderr)
+    elif d == df.index[-1] and pd.isna(df["Close"].iloc[-1]):
+        for k, v in row.items():
+            df.loc[d, k] = v
+    return df
+
+
 def fetch_yahoo(ticker: str) -> tuple[pd.DataFrame, str]:
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(ticker)}?range=2y&interval=1d"
     try:
@@ -269,6 +307,8 @@ def fetch_yahoo(ticker: str) -> tuple[pd.DataFrame, str]:
         df = pd.DataFrame({"Open": q["open"], "High": q["high"], "Low": q["low"],
                            "Close": q["close"], "Volume": q["volume"]}, index=idx, dtype=float)
         df = df[~df.index.duplicated(keep="last")]
+        df = _drop_unfinished_bar(df, res["meta"], tz, ticker)
+        df = _patch_today_from_meta(df, res["meta"], tz, ticker)
         return df, res["meta"].get("currency", "")
     except Exception as e:  # noqa: BLE001  -> fallback: yfinance (handles cookies/crumb)
         print(f"[info] Yahoo API ตรงใช้ไม่ได้ ({e}) ลอง yfinance", file=sys.stderr)
@@ -450,6 +490,21 @@ def _post(url, payload, headers=None):
         return r.status
 
 
+def notify_simple(title: str, message: str) -> None:
+    """แจ้งเตือนสั้น ๆ ทาง ntfy (ใช้กับวันหยุดตลาดและกรณีระบบทำงานผิดพลาด)"""
+    topic = os.getenv("NTFY_TOPIC")
+    if not topic:
+        return
+    body = {"topic": topic, "title": title, "message": message, "priority": 3}
+    url = dashboard_url()
+    if url:
+        body["click"] = url
+    try:
+        _post(os.getenv("NTFY_SERVER", "https://ntfy.sh"), body)
+    except Exception as e:  # noqa: BLE001
+        print(f"[warn] ส่ง ntfy ไม่สำเร็จ: {e}", file=sys.stderr)
+
+
 def dashboard_url() -> str | None:
     if os.getenv("DASHBOARD_URL"):
         return os.getenv("DASHBOARD_URL")
@@ -533,24 +588,23 @@ def main():
             today -= dt.timedelta(days=1)
         data = fetch_demo(stocks, today)
     else:
-        # รอจนราคาปิดของวันนี้พร้อม (เช็กจากหุ้นไทยตัวแรก) — ถ้าไม่มีหลายรอบ = วันหยุดตลาด
-        ref_item = next(s for s in stocks if s.get("group") == "th")
-        wait_min = int(os.getenv("MAX_WAIT_MIN", "40"))
-        force = os.getenv("FORCE") == "1"   # กดรันเอง: ใช้ราคาปิดล่าสุดที่มี แม้เป็นวันหยุด
-        for attempt in range(wait_min // 10 + 1):
-            ref = fetch_item(dict(ref_item))
-            if ref is not None and force:
-                today = ref.index[-1].date()
-                break
-            if ref is not None and ref.index[-1].date() == today:
-                break
-            if attempt < wait_min // 10:
-                print(f"ยังไม่มีราคาปิดวันนี้ (ล่าสุด {None if ref is None else ref.index[-1].date()}) รอ 10 นาที…")
-                time.sleep(600)
-        else:
-            print(f"ตลาดไทยไม่เปิดวันนี้ ({today}) — ไม่อัปเดตและไม่ส่งแจ้งเตือน")
-            return
+        # GitHub อาจรันช้ากว่าเวลาที่ตั้งไว้หลายชั่วโมง (บางครั้งข้ามไปวันถัดไป)
+        # จึงไม่ยึด "วันนี้" แต่ใช้ "วันทำการล่าสุดที่ปิดตลาดแล้ว" ของหุ้นไทย (แท่งที่ยังซื้อขายอยู่ถูกตัดทิ้งตอนดึงข้อมูล)
+        force = os.getenv("FORCE") == "1"   # กดรันเอง: ประมวลผลใหม่แม้เคยทำแล้ว
         data = {s["symbol"]: fetch_item(s) for s in stocks}
+        ref_sym = next(s["symbol"] for s in stocks if s.get("group") == "th")
+        ref = data.get(ref_sym)
+        if ref is None or ref.dropna(subset=["Close"]).empty:
+            raise RuntimeError(f"ดึงราคาอ้างอิง {ref_sym} ไม่ได้")
+        session = ref.dropna(subset=["Close"]).index[-1].date()
+        already = PREV_RAW.get("market_date") == session.isoformat() and PREV_RAW.get("final") is True
+        if already and not force:
+            print(f"วันทำการล่าสุด ({session}) อัปเดตไปแล้ว — ไม่มีข้อมูลใหม่")
+            if (os.getenv("NOTIFY_HOLIDAY") == "1" and now.weekday() < 5 and now.hour >= 17
+                    and session < now.date()):
+                notify_simple("📅 วันนี้ตลาดหุ้นไทยปิด", "ไม่มีราคาใหม่วันนี้ Dashboard ยังแสดงข้อมูลวันทำการล่าสุด")
+            return
+        today = session
 
     items, missing = [], []
     for s in stocks:
@@ -561,7 +615,7 @@ def main():
         x = analyse(s, df, cfg)
         # กันแจ้งซ้ำ: ตลาดต่างประเทศที่ยังไม่มีแท่งใหม่ (เช่นวันหยุดสหรัฐฯ) จะไม่ยิง alert ซ้ำ
         p = prev.get(x["symbol"])
-        if p and p.get("as_of") == x["as_of"]:
+        if p and p.get("as_of") == x["as_of"] and PREV_RAW.get("final") is True:
             x["alerts"], x["stale"] = [], True
         else:
             x["stale"] = False
@@ -573,7 +627,7 @@ def main():
     v = verdict(items)
     payload = {
         "generated_at": now.isoformat(timespec="minutes"), "market_date": today.isoformat(),
-        "demo": args.demo, "verdict": v, "missing": missing,
+        "demo": args.demo, "final": not args.demo, "verdict": v, "missing": missing,
         "settings": {"rsi_overbought": cfg["rsi_overbought"], "rsi_oversold": cfg["rsi_oversold"],
                      "drop_alert_pct": cfg["drop_alert_pct"], "srsi_upper": cfg.get("srsi_upper", 80),
                      "srsi_lower": cfg.get("srsi_lower", 20),
@@ -599,4 +653,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as e:  # noqa: BLE001
+        notify_simple("⚠️ 7PM Health Check อัปเดตไม่สำเร็จ",
+                      f"{type(e).__name__}: {str(e)[:300]}\nระบบจะลองใหม่ในรอบถัดไป หรือกด Run workflow เองได้")
+        raise
