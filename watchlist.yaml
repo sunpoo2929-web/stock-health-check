@@ -6,7 +6,7 @@
 # buy_zone ใส่ให้ตัวไหนก็ได้ (ไม่บังคับ) เช่น  buy_zone: [36, 38]
 
 stocks:
-  - {symbol: SET,      name: SET Index,        group: index, status: accumulate}
+  - {symbol: TDEX,     name: ThaiDEX SET50 ETF (ภาพรวมตลาดแทนดัชนี SET), group: index, status: accumulate}
   - {symbol: NASDAQ,   name: NASDAQ Composite, group: index, status: accumulate, underlying: "^IXIC"}
   - {symbol: BCP,      name: บางจาก,            group: th, status: accumulate}
   - {symbol: PTT,      name: ปตท.,              group: th, status: accumulate}
